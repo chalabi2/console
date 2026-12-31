@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   deriveMaintenanceStatus,
   deriveProviderVerification,
+  describeEligibilityFailure,
   evaluateVerificationRequirement,
   prescreenProviders,
   verificationRequirementToYaml
@@ -160,5 +161,105 @@ describe(verificationRequirementToYaml.name, () => {
 
   it("omits the verification block for L0", () => {
     expect(verificationRequirementToYaml({ ...baseRequirement, minTier: "L0" })).toBe("# No verification requirement");
+  });
+});
+
+describe("verification boundaries", () => {
+  it("uses a preserved tier only before the end of grace", () => {
+    const provider = mockProviders[3];
+    if (provider.discrepancy.kind === "none") throw new Error("Missing grace fixture");
+    const state = { ...provider, attestations: [] };
+    expect(deriveProviderVerification(state, REVIEW_NOW)).toMatchObject({ bestTier: "L0", policyTier: "L3" });
+    expect(deriveProviderVerification(state, new Date(provider.discrepancy.graceEndsAt)).policyTier).toBe("L0");
+  });
+
+  it("counts only active bonded auditors with unexpired evidence", () => {
+    const provider = mockProviders[0];
+    const fact = provider.attestations[0];
+    const summary = deriveProviderVerification(
+      {
+        ...provider,
+        attestations: [
+          { ...fact, status: "revoked" },
+          { ...fact, expiresAt: REVIEW_NOW.toISOString() },
+          { ...fact, auditor: { ...fact.auditor, status: "frozen" } },
+          { ...fact, auditor: { ...fact.auditor, bondStatus: "unbonding" } }
+        ]
+      },
+      REVIEW_NOW
+    );
+    expect(summary).toEqual({ validAttestations: [], bestTier: "L0", policyTier: "L0", capabilities: [] });
+  });
+
+  it("requires one named auditor match and counts a repeated auditor once", () => {
+    const provider = mockProviders[0];
+    const fact = provider.attestations[0];
+    expect(
+      evaluateVerificationRequirement(
+        { ...provider, attestations: [fact, fact] },
+        { ...baseRequirement, requiredCapabilities: [], requiredAuditors: ["missing"], minAuditorCount: 2 },
+        REVIEW_NOW
+      )
+    ).toEqual({
+      kind: "ineligible",
+      failures: [
+        { code: "auditor-count", actual: 1, required: 2 },
+        { code: "required-auditor", mode: "any" }
+      ]
+    });
+  });
+
+  it("allows L1 before the provider posts a bond or a snapshot", () => {
+    expect(evaluateVerificationRequirement(mockProviders[2], { ...baseRequirement, minTier: "L1", requiredCapabilities: [] }, REVIEW_NOW)).toEqual({
+      kind: "eligible"
+    });
+  });
+
+  it("starts and ends maintenance exactly at the advertised timestamps", () => {
+    expect(deriveMaintenanceStatus({ kind: "none" }, REVIEW_NOW)).toBe("none");
+    const window = mockProviders[1].maintenance;
+    if (window.kind !== "window") throw new Error("Missing maintenance fixture");
+    expect(deriveMaintenanceStatus(window, new Date(window.startsAt))).toBe("active");
+    expect(deriveMaintenanceStatus(window, new Date(window.expectedEndsAt))).toBe("elapsed");
+  });
+
+  it("omits empty SDL fields and preserves the named auditor mode", () => {
+    const tierOnly = { ...baseRequirement, minAuditorCount: 0, requiredCapabilities: [] };
+    expect(verificationRequirementToYaml(tierOnly)).toBe("verification:\n  min_tier: 2");
+    expect(verificationRequirementToYaml({ ...tierOnly, requiredAuditors: ["akash1first", "akash1second"], auditorMode: "all" })).toBe(
+      "verification:\n  min_tier: 2\n  auditor_mode: all\n  auditors:\n    - akash1first\n    - akash1second"
+    );
+  });
+
+  it("explains the individual filters behind a failed placement", () => {
+    const result = evaluateVerificationRequirement(
+      mockProviders[2],
+      { ...baseRequirement, requiredCapabilities: ["bare_metal"], requiredAuditors: ["missing"] },
+      REVIEW_NOW
+    );
+    if (result.kind !== "ineligible") throw new Error("Expected an ineligible provider");
+    expect(result.failures.map(describeEligibilityFailure)).toEqual([
+      "No snapshot posted",
+      "Provider bond not posted",
+      "Requires L2; provider is L1",
+      "Missing Bare metal",
+      "Requires 1 qualified auditor; found 0",
+      "Does not satisfy any named-auditor policy"
+    ]);
+    expect(describeEligibilityFailure({ code: "snapshot", state: "suspended" })).toBe("Snapshot suspended");
+    expect(describeEligibilityFailure({ code: "bond", state: "unbonding" })).toBe("Provider bond unbonding");
+    expect(describeEligibilityFailure({ code: "auditor-count", required: 2, actual: 1 })).toBe("Requires 2 qualified auditors; found 1");
+  });
+
+  it.each(["tier", "uptime", "price", "best-match"] as const)("orders ties and missing metrics consistently for %s", sortBy => {
+    const provider = mockProviders[0];
+    const providers = [
+      { ...provider, name: "Unknown", uptime: undefined, monthlyPrice: undefined },
+      { ...provider, name: "Zulu", uptime: 99, monthlyPrice: 10 },
+      { ...provider, name: "Costly", uptime: 99, monthlyPrice: 20 },
+      { ...provider, name: "Alpha", uptime: 99, monthlyPrice: 10 }
+    ];
+    const results = prescreenProviders({ providers, requirement: baseRequirement, sortBy, region: "all", now: REVIEW_NOW });
+    expect(results.map(result => result.provider.name)).toEqual(["Alpha", "Zulu", "Costly", "Unknown"]);
   });
 });

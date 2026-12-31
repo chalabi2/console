@@ -22,7 +22,7 @@ describe(fetchProviderVerificationFeed.name, () => {
       owner: provider,
       name: "Overclock Labs",
       region: "us-west",
-      snapshot: { kind: "current", resources: { cpu: 4, gpu: 1, memoryGi: 16, storageTi: 1 } },
+      snapshot: { kind: "current", hash: "base64:snapshot", resources: { cpu: 4, gpu: 1, memoryGi: 16, storageTi: 1 } },
       bond: { kind: "bonded", amount: "1,000 AKT", required: "25 AKT" },
       discrepancy: { kind: "grace", id: "9", preservedTier: "L3" },
       activeLease: {
@@ -47,6 +47,84 @@ describe(fetchProviderVerificationFeed.name, () => {
       auditor: { status: "active", bondStatus: "bonded" }
     });
     expect(feed.providers[0].auditEscrows[0]).toMatchObject({ id: "12", status: "consumed", auditorName: "Auditor akash1audi…ditor" });
+  });
+
+  it.each([404, 500])("treats missing optional records as empty on HTTP %s", async status => {
+    const fetchMock = vi.fn(async input => {
+      const path = new URL(String(input)).pathname;
+      if (/\/(bond|snapshot|grace)$/.test(path)) return Response.json({ code: 5 }, { status });
+      if (path.endsWith("/leases/list")) return jsonResponse({ leases: [] });
+      return jsonResponse(responseFor(path));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const feed = await fetchProviderVerificationFeed("http://testnet.example:1317/");
+    expect(feed.providers[0]).toMatchObject({
+      snapshot: { kind: "not-posted" },
+      bond: { kind: "insufficient", amount: "0 AKT", required: "Unknown" },
+      discrepancy: { kind: "none" },
+      activeLease: { kind: "none" }
+    });
+    expect(fetchMock).toHaveBeenCalledWith("http://testnet.example:1317/akash/verification/v1/providers/akash1provider/snapshot", {
+      headers: { Accept: "application/json" },
+      signal: expect.any(AbortSignal)
+    });
+    expect(fetchMock).toHaveBeenCalledWith("http://testnet.example:1317/akash/verification/v1/params", {
+      headers: { Accept: "application/json" },
+      signal: expect.any(AbortSignal)
+    });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/orders/info"))).toBe(false);
+  });
+
+  it.each([500, 503])("propagates a failed optional query on HTTP %s", async status => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async input => {
+        const path = new URL(String(input)).pathname;
+        return path.endsWith("/bond") ? Response.json({ code: 9 }, { status }) : jsonResponse(responseFor(path));
+      })
+    );
+    await expect(fetchProviderVerificationFeed("http://testnet.example:1317")).rejects.toThrow("/bond returned " + status);
+  });
+
+  it.each([
+    [false, "stale"],
+    [true, "suspended"]
+  ] as const)("applies suspension %s at the exact snapshot deadline", async (suspended, kind) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/discrepancies"))
+          return jsonResponse({
+            discrepancies: [
+              { id: "6", provider: "other", resolution_status: "discrepancy_status_pending" },
+              { id: "7", provider, resolution_status: "discrepancy_status_pending" }
+            ]
+          });
+        if (path.endsWith("/snapshot"))
+          return jsonResponse({
+            snapshot: {
+              snapshot_hash: "state",
+              resource_summary: { total_gpus: 1, total_vcpus: 4, total_memory_mb: "16384", total_storage_mb: "1048576" },
+              posted_at: "2026-07-20T11:00:00Z",
+              compliance_deadline: "2026-07-21T11:00:00Z",
+              suspended
+            }
+          });
+        if (path.endsWith("/bond"))
+          return jsonResponse({
+            bond: { bonded_amount: { denom: "uakt", amount: "1000000" }, unbonding_entries: [] },
+            required_for_current_tier: { denom: "uakt", amount: "1000000" }
+          });
+        return jsonResponse(responseFor(path));
+      })
+    );
+    const feed = await fetchProviderVerificationFeed("http://testnet.example:1317", new Date("2026-07-21T11:00:00Z"));
+    expect(feed.providers[0]).toMatchObject({
+      snapshot: { kind },
+      bond: { kind: "bonded", amount: "1 AKT", required: "1 AKT" },
+      discrepancy: { kind: "under-review", id: "7" }
+    });
   });
 
   it("rejects a non-successful required query", async () => {
